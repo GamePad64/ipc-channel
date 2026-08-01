@@ -14,10 +14,12 @@
 //! access the `RouterProxy` methods (via `ROUTER`'s `Deref` for `RouterProxy`.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::{LazyLock, Mutex};
+#[cfg(not(target_family = "wasm"))]
 use std::thread::{self, JoinHandle};
 
-use crate::error::SerDeError;
+use crate::error::{SerDeError, TrySelectError};
 use crate::ipc::OpaqueIpcReceiver;
 use crate::ipc::{self, IpcMessage, IpcReceiver, IpcReceiverSet, IpcSelectionResult, IpcSender};
 use crossbeam_channel::{self, Receiver, Sender};
@@ -27,6 +29,16 @@ use serde_core::{Deserialize, Serialize};
 /// Add routes ([add_typed_route](RouterProxy::add_typed_route)), or convert `IpcReceiver<T>`
 /// to crossbeam channels (e.g. [route_ipc_receiver_to_new_crossbeam_receiver](RouterProxy::route_ipc_receiver_to_new_crossbeam_receiver))
 pub static ROUTER: LazyLock<RouterProxy> = LazyLock::new(RouterProxy::new);
+
+/// What `RouterProxy` holds to wait for the router loop to finish.
+///
+/// wasip2 has no threads (`thread::spawn` fails at run time with `os error 58`),
+/// so there the loop is a task on the caller's `LocalSet` and there is nothing
+/// to join. See [`Router::run_async`].
+#[cfg(not(target_family = "wasm"))]
+type RouterLoopHandle = JoinHandle<()>;
+#[cfg(target_family = "wasm")]
+type RouterLoopHandle = ();
 
 /// A `RouterProxy` provides methods for talking to the router. Calling
 /// [new](RouterProxy::new) automatically spins up a router thread which
@@ -51,10 +63,17 @@ impl RouterProxy {
         // Router proxy takes both sending ends.
         let (msg_sender, msg_receiver) = crossbeam_channel::unbounded();
         let (wakeup_sender, wakeup_receiver) = ipc::channel().unwrap();
+        #[cfg(not(target_family = "wasm"))]
         let handle = thread::Builder::new()
             .name("router-proxy".to_string())
             .spawn(move || Router::new(msg_receiver, wakeup_receiver).run())
             .expect("Failed to spawn router proxy thread");
+        #[cfg(target_family = "wasm")]
+        let handle = {
+            tokio::task::spawn_local(async move {
+                Router::new(msg_receiver, wakeup_receiver).run_async().await
+            });
+        };
         RouterProxy {
             comm: Mutex::new(RouterProxyComm {
                 msg_sender,
@@ -138,7 +157,22 @@ impl RouterProxy {
         }
         comm.shutdown = true;
 
+        // wasip2: the router shares this thread's runtime, so it cannot make
+        // progress while we block. Signal it and let it observe that on its next
+        // poll, rather than waiting for an ack that could never arrive.
+        #[cfg(target_family = "wasm")]
+        {
+            let (ack_sender, _ack_receiver) = crossbeam_channel::unbounded();
+            if comm.wakeup_sender.send(()).is_ok() {
+                let _ = comm.msg_sender.send(RouterMsg::Shutdown(ack_sender));
+            }
+            let _ = comm.handle.take();
+            return;
+        }
+
+        #[cfg(not(target_family = "wasm"))]
         let (ack_sender, ack_receiver) = crossbeam_channel::unbounded();
+        #[cfg(not(target_family = "wasm"))]
         comm.wakeup_sender
             .send(())
             .map(|_| {
@@ -148,6 +182,7 @@ impl RouterProxy {
                 ack_receiver.recv().unwrap();
             })
             .unwrap();
+        #[cfg(not(target_family = "wasm"))]
         comm.handle
             .take()
             .expect("Should have a join handle at shutdown")
@@ -188,7 +223,7 @@ struct RouterProxyComm {
     msg_sender: Sender<RouterMsg>,
     wakeup_sender: IpcSender<()>,
     shutdown: bool,
-    handle: Option<JoinHandle<()>>,
+    handle: Option<RouterLoopHandle>,
 }
 
 /// Router runs in its own thread listening for events. Adds events to its IpcReceiverSet
@@ -232,45 +267,76 @@ impl Router {
                 Err(_) => break,
             };
 
-            // Iterate over numerous events that were ready at this time.
-            for result in results.into_iter() {
-                match result {
-                    // Message came from the RouterProxy. Listen on our `msg_receiver`
-                    // channel.
-                    IpcSelectionResult::MessageReceived(id, _) if id == self.msg_wakeup_id => {
-                        match self.msg_receiver.recv().unwrap() {
-                            RouterMsg::AddRoute(receiver, handler) => {
-                                let new_receiver_id =
-                                    self.ipc_receiver_set.add_opaque(receiver).unwrap();
-                                self.handlers.insert(new_receiver_id, handler);
-                            },
-                            RouterMsg::Shutdown(sender) => {
-                                sender
-                                    .send(())
-                                    .expect("Failed to send comfirmation of shutdown.");
-                                return;
-                            },
-                        }
-                    },
-                    // Event from one of our registered receivers, call callback.
-                    IpcSelectionResult::MessageReceived(id, message) => {
-                        match self.handlers.get_mut(&id).unwrap() {
-                            RouterHandler::Once(handler) => {
-                                if let Some(handler) = handler.take() {
-                                    (handler)(message);
-                                }
-                            },
-                            RouterHandler::Multi(ref mut handler) => {
-                                (handler)(message);
-                            },
-                        }
-                    },
-                    IpcSelectionResult::ChannelClosed(id) => {
-                        let _ = self.handlers.remove(&id).unwrap();
-                    },
-                }
+            if self.handle_results(results) == ControlFlow::Break(()) {
+                return;
             }
         }
+    }
+
+    /// [`run`](Self::run), but as a task rather than a thread.
+    ///
+    /// wasip2 has no threads, so the router shares one runtime with every other
+    /// Servo actor. A blocking `select()` would stall all of them, so this polls
+    /// with `try_select` and yields between passes.
+    #[cfg(target_family = "wasm")]
+    async fn run_async(&mut self) {
+        loop {
+            match self.ipc_receiver_set.try_select() {
+                Ok(results) => {
+                    if self.handle_results(results) == ControlFlow::Break(()) {
+                        return;
+                    }
+                },
+                Err(TrySelectError::Empty) => {},
+                Err(_) => return,
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Dispatch one batch of select results.
+    ///
+    /// Returns [`ControlFlow::Break`] when the router has been asked to shut down.
+    fn handle_results(&mut self, results: Vec<IpcSelectionResult>) -> ControlFlow<()> {
+        // Iterate over numerous events that were ready at this time.
+        for result in results.into_iter() {
+            match result {
+                // Message came from the RouterProxy. Listen on our `msg_receiver`
+                // channel.
+                IpcSelectionResult::MessageReceived(id, _) if id == self.msg_wakeup_id => {
+                    match self.msg_receiver.recv().unwrap() {
+                        RouterMsg::AddRoute(receiver, handler) => {
+                            let new_receiver_id =
+                                self.ipc_receiver_set.add_opaque(receiver).unwrap();
+                            self.handlers.insert(new_receiver_id, handler);
+                        },
+                        RouterMsg::Shutdown(sender) => {
+                            // The caller may already have stopped waiting for this
+                            // ack — on wasip2 it never waits at all.
+                            let _ = sender.send(());
+                            return ControlFlow::Break(());
+                        },
+                    }
+                },
+                // Event from one of our registered receivers, call callback.
+                IpcSelectionResult::MessageReceived(id, message) => {
+                    match self.handlers.get_mut(&id).unwrap() {
+                        RouterHandler::Once(handler) => {
+                            if let Some(handler) = handler.take() {
+                                (handler)(message);
+                            }
+                        },
+                        RouterHandler::Multi(ref mut handler) => {
+                            (handler)(message);
+                        },
+                    }
+                },
+                IpcSelectionResult::ChannelClosed(id) => {
+                    let _ = self.handlers.remove(&id).unwrap();
+                },
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
