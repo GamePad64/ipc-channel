@@ -75,3 +75,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_Security",
 ]
+
+# wasip2 has no threads: the router loop runs as a task instead (see src/router.rs).
+[target.'cfg(target_family = "wasm")'.dependencies]
+tokio = { version = "1", features = ["rt"] }
